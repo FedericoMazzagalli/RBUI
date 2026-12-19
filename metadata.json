@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "RBUI: The Right to Live",
+  "description": "A humanist decentralized governance simulator featuring a reactive 3D Wall of Faces, interconnected UBI economics, 25 moral dilemmas, and grounded policy document analysis.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
