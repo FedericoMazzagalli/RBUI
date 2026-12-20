@@ -182,6 +182,35 @@ export interface EndingInfo {
   tone: 'emerald' | 'amber' | 'rose' | 'slate';
 }
 
+export interface DebateTurn {
+  speaker: 'player' | 'citizen';
+  text: string;
+  cycle: number;
+  trustDelta?: number;
+  moodDelta?: number;
+  persuaded?: boolean;
+  shiftNote?: string;
+}
+
+export interface SavedRunRecord {
+  id: string;
+  finishedAt: number;
+  endingId: EndingId;
+  endingTitle: string;
+  endingTone: EndingInfo['tone'];
+  cyclesPlayed: number;
+  year: number;
+  lawsPassed: number;
+  dignity: number;
+  cohesion: number;
+  inflation: number;
+  debt: number;
+  corporatePower: number;
+  ubiMonthly: number;
+  debatesHeld: number;
+  chronicle: ChronicleEntry[];
+}
+
 export interface GameState {
   screen: GameScreen;
   phase: TurnPhase;
@@ -208,4 +237,6 @@ export interface GameState {
   corporateBailouts: number;
   passedLawsCount: number;
   muted: boolean;
+  debateHistory: Record<string, DebateTurn[]>;
+  debatesHeld: number;
 }

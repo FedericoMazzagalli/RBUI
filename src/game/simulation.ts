@@ -140,6 +140,8 @@ export function createInitialGameState(
     corporateBailouts: 0,
     passedLawsCount: 0,
     muted: false,
+    debateHistory: {},
+    debatesHeld: 0,
   };
 }
 

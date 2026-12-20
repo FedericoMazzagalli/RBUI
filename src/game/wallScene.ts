@@ -12,6 +12,8 @@ export interface WallSceneSnapshot {
   citizens: Citizen[];
   economy: EconomyState;
   selectedCitizenId: string | null;
+  speakingCitizenId: string | null;
+  thinkingCitizenId: string | null;
   cameraPreset: CameraPreset;
   predictedVotes: Record<string, VoteChoice>;
   showVoteColors: boolean;
@@ -31,6 +33,12 @@ interface CitizenRig {
   rightLid: THREE.Mesh;
   leftPupil: THREE.Mesh;
   rightPupil: THREE.Mesh;
+  leftIris: THREE.Mesh;
+  rightIris: THREE.Mesh;
+  leftCatch: THREE.Mesh;
+  rightCatch: THREE.Mesh;
+  lowerLip: THREE.Mesh;
+  lampMat: THREE.MeshStandardMaterial;
   ringMat: THREE.MeshStandardMaterial;
   haloMat: THREE.MeshBasicMaterial;
   plaqueMat: THREE.MeshStandardMaterial;
@@ -44,6 +52,7 @@ interface CitizenRig {
   lastPulseSeen: number;
   animTimer: number;
   animKind: 'none' | 'nod' | 'shake' | 'cheer' | 'sigh';
+  reactionFlare: number;
   currentRingColor: THREE.Color;
   targetRingColor: THREE.Color;
   hoverAmount: number;
@@ -230,6 +239,33 @@ function createSculptedBust(
   halo.position.set(0, 0.25, -0.005);
   root.add(halo);
 
+  // Recessed niche overhead brass lamp hood + warm lens bar
+  const lampHood = new THREE.Mesh(
+    new THREE.BoxGeometry(1.18, 0.1, 0.34),
+    brassMat,
+  );
+  lampHood.position.set(0, 1.38, 0.16);
+  root.add(lampHood);
+
+  const lampMat = new THREE.MeshStandardMaterial({
+    color: '#ffe3b3',
+    emissive: '#f0b96b',
+    emissiveIntensity: 0.45,
+    roughness: 0.25,
+    metalness: 0.1,
+  });
+  const lampBar = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.04, 0.16), lampMat);
+  lampBar.position.set(0, 1.32, 0.18);
+  root.add(lampBar);
+
+  // Subtle brass corner brackets on plinth
+  const bracketGeo = new THREE.BoxGeometry(0.14, 0.18, 0.14);
+  const bracketL = new THREE.Mesh(bracketGeo, brassMat);
+  bracketL.position.set(-1.24, -1.36, 0.36);
+  const bracketR = bracketL.clone();
+  bracketR.position.x = 1.24;
+  root.add(bracketL, bracketR);
+
   // Plinth shelf beneath bust
   const plinth = new THREE.Mesh(
     new THREE.BoxGeometry(2.58, 0.22, 0.72),
@@ -358,16 +394,47 @@ function createSculptedBust(
   earR.position.x = 0.46 * app.jawWidth;
   headPivot.add(earL, earR);
 
-  // Nose bridge & tip
+  // Nose bridge, tip & subtle cheek warmth
   const noseMat = skinMat;
-  const nose = new THREE.Mesh(
-    new THREE.ConeGeometry(0.078, 0.24, 10),
+  const noseBridge = new THREE.Mesh(
+    new THREE.BoxGeometry(0.08, 0.22, 0.09),
     noseMat,
   );
-  nose.rotation.x = 0.32;
-  nose.scale.set(0.95, 1.0, 1.25);
-  nose.position.set(0, -0.02, 0.50);
-  headPivot.add(nose);
+  noseBridge.position.set(0, 0.04, 0.48);
+  noseBridge.rotation.x = -0.18;
+  const nose = new THREE.Mesh(
+    new THREE.ConeGeometry(0.082, 0.22, 10),
+    noseMat,
+  );
+  nose.rotation.x = 0.34;
+  nose.scale.set(0.98, 0.92, 1.25);
+  nose.position.set(0, -0.05, 0.51);
+  headPivot.add(noseBridge, nose);
+
+  const cheekColor = new THREE.Color(app.skin).lerp(new THREE.Color('#c97062'), 0.22);
+  const cheekMat = new THREE.MeshStandardMaterial({
+    color: cheekColor,
+    roughness: 0.68,
+    metalness: 0.0,
+    transparent: true,
+    opacity: 0.42,
+  });
+  const cheekGeo = new THREE.SphereGeometry(0.11, 10, 8);
+  const cheekL = new THREE.Mesh(cheekGeo, cheekMat);
+  cheekL.scale.set(1.2, 0.72, 0.32);
+  cheekL.position.set(-0.24 * app.jawWidth, -0.06, 0.43);
+  const cheekR = cheekL.clone();
+  cheekR.position.x = 0.24 * app.jawWidth;
+  headPivot.add(cheekL, cheekR);
+
+  // Subtle sculpted chin contour
+  const chin = new THREE.Mesh(
+    new THREE.SphereGeometry(0.13, 12, 10),
+    skinMat,
+  );
+  chin.scale.set(1.18, 0.75, 0.88);
+  chin.position.set(0, -0.44, 0.36);
+  headPivot.add(chin);
 
   // Hair styles (distinct sculptural silhouettes!)
   if (app.hairStyle === 'bob') {
@@ -509,20 +576,31 @@ function createSculptedBust(
     headPivot.add(piece);
   }
 
-  // Eyes (sclera + iris/pupil + animated eyelids)
+  // Eyes (sclera + iris tint + pupil + specular catchlight + animated eyelids)
   const scleraMat = new THREE.MeshStandardMaterial({
-    color: '#f5f2ed',
-    roughness: 0.25,
+    color: '#f7f4ef',
+    roughness: 0.2,
     metalness: 0,
   });
-  const pupilMat = new THREE.MeshStandardMaterial({
-    color: '#1e1916',
-    roughness: 0.15,
-    metalness: 0.1,
+  const irisPalette = ['#5c4632', '#3c4e3e', '#46586e', '#694e34', '#38302b'];
+  const hash = citizen.name.split('').reduce((a, ch) => a + ch.charCodeAt(0), 0);
+  const irisMat = new THREE.MeshStandardMaterial({
+    color: irisPalette[hash % irisPalette.length],
+    roughness: 0.18,
+    metalness: 0.08,
   });
-  const eyeGeo = new THREE.SphereGeometry(0.072, 12, 10);
-  const pupilGeo = new THREE.SphereGeometry(0.036, 10, 8);
-  const lidGeo = new THREE.BoxGeometry(0.16, 0.08, 0.06);
+  const pupilMat = new THREE.MeshStandardMaterial({
+    color: '#171311',
+    roughness: 0.1,
+    metalness: 0.15,
+  });
+  const catchMat = new THREE.MeshBasicMaterial({color: '#ffffff'});
+
+  const eyeGeo = new THREE.SphereGeometry(0.074, 14, 12);
+  const irisGeo = new THREE.SphereGeometry(0.044, 12, 10);
+  const pupilGeo = new THREE.SphereGeometry(0.026, 10, 8);
+  const catchGeo = new THREE.SphereGeometry(0.011, 8, 8);
+  const lidGeo = new THREE.BoxGeometry(0.165, 0.084, 0.065);
 
   const eyeLX = -0.175;
   const eyeRX = 0.175;
@@ -534,19 +612,40 @@ function createSculptedBust(
   const eyeR = new THREE.Mesh(eyeGeo, scleraMat);
   eyeR.position.set(eyeRX, eyeY, eyeZ);
 
+  const leftIris = new THREE.Mesh(irisGeo, irisMat);
+  leftIris.position.set(eyeLX, eyeY, eyeZ + 0.048);
+  const rightIris = new THREE.Mesh(irisGeo, irisMat);
+  rightIris.position.set(eyeRX, eyeY, eyeZ + 0.048);
+
   const leftPupil = new THREE.Mesh(pupilGeo, pupilMat);
-  leftPupil.position.set(eyeLX, eyeY, eyeZ + 0.052);
+  leftPupil.position.set(eyeLX, eyeY, eyeZ + 0.062);
   const rightPupil = new THREE.Mesh(pupilGeo, pupilMat);
-  rightPupil.position.set(eyeRX, eyeY, eyeZ + 0.052);
+  rightPupil.position.set(eyeRX, eyeY, eyeZ + 0.062);
+
+  const leftCatch = new THREE.Mesh(catchGeo, catchMat);
+  leftCatch.position.set(eyeLX + 0.018, eyeY + 0.02, eyeZ + 0.079);
+  const rightCatch = new THREE.Mesh(catchGeo, catchMat);
+  rightCatch.position.set(eyeRX + 0.018, eyeY + 0.02, eyeZ + 0.079);
 
   const leftLid = new THREE.Mesh(lidGeo, skinMat);
-  leftLid.position.set(eyeLX, eyeY + 0.07, eyeZ + 0.048);
+  leftLid.position.set(eyeLX, eyeY + 0.07, eyeZ + 0.05);
   leftLid.scale.y = 0.01;
   const rightLid = new THREE.Mesh(lidGeo, skinMat);
-  rightLid.position.set(eyeRX, eyeY + 0.07, eyeZ + 0.048);
+  rightLid.position.set(eyeRX, eyeY + 0.07, eyeZ + 0.05);
   rightLid.scale.y = 0.01;
 
-  headPivot.add(eyeL, eyeR, leftPupil, rightPupil, leftLid, rightLid);
+  headPivot.add(
+    eyeL,
+    eyeR,
+    leftIris,
+    rightIris,
+    leftPupil,
+    rightPupil,
+    leftCatch,
+    rightCatch,
+    leftLid,
+    rightLid,
+  );
 
   // Glasses (round or square)
   if (app.accessory === 'round_glasses' || app.accessory === 'square_glasses') {
@@ -591,18 +690,28 @@ function createSculptedBust(
   rightBrow.position.set(eyeRX, eyeY + 0.145, eyeZ + 0.068);
   headPivot.add(leftBrow, rightBrow);
 
-  // Articulated mouth (bends via pivot rotation + curved smile arc bar)
+  // Articulated mouth (curved upper/smile arc + lower talking lip)
   const mouthPivot = new THREE.Group();
   mouthPivot.position.set(0, -0.22, 0.45);
   headPivot.add(mouthPivot);
+  const lipColor = new THREE.Color(app.skin).lerp(new THREE.Color('#7f3f3a'), 0.56);
   const mouthMat = new THREE.MeshStandardMaterial({
-    color: '#7a403a',
-    roughness: 0.65,
+    color: lipColor,
+    roughness: 0.52,
+    metalness: 0.02,
   });
-  const mouthCurve = new THREE.TorusGeometry(0.12, 0.024, 8, 16, Math.PI * 0.78);
+  const mouthCurve = new THREE.TorusGeometry(0.12, 0.024, 10, 18, Math.PI * 0.78);
   const mouthBar = new THREE.Mesh(mouthCurve, mouthMat);
   mouthBar.rotation.z = Math.PI * 0.11;
   mouthPivot.add(mouthBar);
+
+  const lowerLip = new THREE.Mesh(
+    new THREE.SphereGeometry(0.082, 10, 8),
+    mouthMat,
+  );
+  lowerLip.scale.set(1.2, 0.34, 0.42);
+  lowerLip.position.set(0, -0.028, 0.01);
+  mouthPivot.add(lowerLip);
 
   // Invisible raycast proxy box on layer 1 for effortless click/hover
   const proxyMesh = new THREE.Mesh(
@@ -627,6 +736,12 @@ function createSculptedBust(
     rightLid,
     leftPupil,
     rightPupil,
+    leftIris,
+    rightIris,
+    leftCatch,
+    rightCatch,
+    lowerLip,
+    lampMat,
     ringMat,
     haloMat,
     plaqueMat,
@@ -640,6 +755,7 @@ function createSculptedBust(
     lastPulseSeen: citizen.reactionPulse,
     animTimer: 0,
     animKind: 'none',
+    reactionFlare: 0,
     currentRingColor: COLOR_NEUTRAL.clone(),
     targetRingColor: COLOR_NEUTRAL.clone(),
     hoverAmount: 0,
@@ -1160,7 +1276,8 @@ export class WallOfFacesScene {
       if (c.reactionPulse > rig.lastPulseSeen) {
         rig.lastPulseSeen = c.reactionPulse;
         rig.animKind = c.reactionKind;
-        rig.animTimer = c.reactionKind === 'cheer' ? 1.1 : 0.78;
+        rig.animTimer = c.reactionKind === 'cheer' ? 1.25 : 0.88;
+        rig.reactionFlare = 1.0;
       }
 
       if (snap.showVoteColors) {
@@ -1497,30 +1614,56 @@ export class WallOfFacesScene {
         dt,
       );
 
-      // Gentle breathing
-      const breath = Math.sin(this.elapsed * 1.45 + rig.phaseOffset) * 0.025;
+      const isSpeaking = rig.id === this.snapshot.speakingCitizenId;
+      const isThinking = rig.id === this.snapshot.thinkingCitizenId;
+
+      if (rig.reactionFlare > 0.005) {
+        rig.reactionFlare *= Math.exp(-dt * 2.8);
+      } else {
+        rig.reactionFlare = 0;
+      }
+
+      // Gentle breathing + posture lean (forward when listening/selected, back when indignant)
+      const breathSpeed = isSpeaking ? 2.4 : 1.45;
+      const breath = Math.sin(this.elapsed * breathSpeed + rig.phaseOffset) * 0.025;
       rig.torso.position.y = -0.78 + breath;
+      const targetLeanX = isSpeaking || isThinking ? 0.095 : isSelected ? 0.055 : moodNorm < -0.45 ? -0.05 : 0;
+      rig.torso.rotation.x = THREE.MathUtils.damp(
+        rig.torso.rotation.x,
+        targetLeanX,
+        5,
+        dt,
+      );
       rig.root.position.z =
-        rig.worldPos.z + Math.cos(rig.facingAngle) * rig.hoverAmount * 0.28;
+        rig.worldPos.z + Math.cos(rig.facingAngle) * rig.hoverAmount * 0.32;
       rig.root.position.x =
-        rig.worldPos.x + Math.sin(rig.facingAngle) * rig.hoverAmount * 0.28;
+        rig.worldPos.x + Math.sin(rig.facingAngle) * rig.hoverAmount * 0.32;
 
       // Reaction animations (nod / shake / cheer / sigh)
       let extraPitch = 0;
       let extraYaw = 0;
+      let extraRoll = 0;
       if (rig.animTimer > 0) {
         rig.animTimer = Math.max(0, rig.animTimer - dt);
         const t = rig.animTimer;
         if (rig.animKind === 'nod') {
-          extraPitch = Math.sin(t * 16) * 0.14 * Math.min(1, t * 2);
+          extraPitch = Math.sin(t * 16) * 0.16 * Math.min(1, t * 2);
         } else if (rig.animKind === 'shake') {
-          extraYaw = Math.sin(t * 20) * 0.2 * Math.min(1, t * 2);
+          extraYaw = Math.sin(t * 20) * 0.22 * Math.min(1, t * 2);
         } else if (rig.animKind === 'cheer') {
-          extraPitch = -0.1 + Math.sin(t * 14) * 0.1 * Math.min(1, t * 2);
-          rig.torso.position.y += Math.abs(Math.sin(t * 10)) * 0.08 * t;
+          extraPitch = -0.11 + Math.sin(t * 14) * 0.11 * Math.min(1, t * 2);
+          rig.torso.position.y += Math.abs(Math.sin(t * 10)) * 0.09 * t;
         } else if (rig.animKind === 'sigh') {
-          extraPitch = 0.16 * Math.min(1, t * 1.8);
+          extraPitch = 0.19 * Math.min(1, t * 1.8);
         }
+      }
+
+      if (isThinking) {
+        extraRoll = 0.09 + Math.sin(this.elapsed * 2.2) * 0.025;
+        extraPitch += -0.04;
+      } else if (isSpeaking) {
+        extraPitch += Math.sin(this.elapsed * 5.2 + rig.phaseOffset) * 0.045;
+        extraRoll = Math.sin(this.elapsed * 2.6 + rig.phaseOffset) * 0.04;
       }
 
       // Expressive head posture + gentle cursor tracking
@@ -1530,24 +1673,48 @@ export class WallOfFacesScene {
 
       rig.headPivot.rotation.y = THREE.MathUtils.damp(
         rig.headPivot.rotation.y,
-        lookYaw + extraYaw + (isSelected ? 0 : Math.sin(this.elapsed * 0.55 + rig.phaseOffset) * 0.05),
+        (isSelected ? lookYaw * 0.35 : lookYaw) +
+          extraYaw +
+          (isSelected ? 0 : Math.sin(this.elapsed * 0.55 + rig.phaseOffset) * 0.05),
         5,
         dt,
       );
       rig.headPivot.rotation.x = THREE.MathUtils.damp(
         rig.headPivot.rotation.x,
-        lookPitch + moodTilt + extraPitch,
+        (isSelected ? lookPitch * 0.4 : lookPitch) + moodTilt + extraPitch,
+        5,
+        dt,
+      );
+      rig.headPivot.rotation.z = THREE.MathUtils.damp(
+        rig.headPivot.rotation.z,
+        extraRoll,
         5,
         dt,
       );
 
-      // Subtle pupil tracking
-      const pupilOffX = THREE.MathUtils.clamp(this.pointerNdc.x * 0.022, -0.022, 0.022);
-      const pupilOffY = THREE.MathUtils.clamp(this.pointerNdc.y * 0.015, -0.015, 0.015);
+      // Subtle pupil, iris & catchlight tracking
+      const pupilOffX = THREE.MathUtils.clamp(
+        this.pointerNdc.x * (isSelected ? 0.012 : 0.022),
+        -0.022,
+        0.022,
+      );
+      const pupilOffY = THREE.MathUtils.clamp(
+        this.pointerNdc.y * (isSelected ? 0.008 : 0.015),
+        -0.015,
+        0.015,
+      );
+      rig.leftIris.position.x = -0.175 + pupilOffX * 0.72;
+      rig.rightIris.position.x = 0.175 + pupilOffX * 0.72;
+      rig.leftIris.position.y = 0.095 + pupilOffY * 0.72;
+      rig.rightIris.position.y = 0.095 + pupilOffY * 0.72;
       rig.leftPupil.position.x = -0.175 + pupilOffX;
       rig.rightPupil.position.x = 0.175 + pupilOffX;
       rig.leftPupil.position.y = 0.095 + pupilOffY;
       rig.rightPupil.position.y = 0.095 + pupilOffY;
+      rig.leftCatch.position.x = -0.175 + pupilOffX * 0.8 + 0.018;
+      rig.rightCatch.position.x = 0.175 + pupilOffX * 0.8 + 0.018;
+      rig.leftCatch.position.y = 0.095 + pupilOffY * 0.8 + 0.02;
+      rig.rightCatch.position.y = 0.095 + pupilOffY * 0.8 + 0.02;
 
       // Natural blinking
       rig.blinkTimer -= dt;
@@ -1565,9 +1732,14 @@ export class WallOfFacesScene {
         rig.rightLid.scale.y = 0.01;
       }
 
-      // Eyebrows shift & tilt unmistakably with mood
-      const browLift = moodNorm > 0.2 ? moodNorm * 0.045 : moodNorm < -0.3 ? -0.02 : 0.015;
-      // Positive angle tilts outer brow down (worry/sadness), negative tilts inner brow down (anger)
+      // Eyebrows shift & tilt unmistakably with mood / thinking
+      const browLift = isThinking
+        ? 0.042
+        : moodNorm > 0.2
+          ? moodNorm * 0.045
+          : moodNorm < -0.3
+            ? -0.02
+            : 0.015;
       const browAngle =
         moodNorm <= -0.45
           ? -0.34
@@ -1577,7 +1749,7 @@ export class WallOfFacesScene {
 
       rig.leftBrow.position.y = THREE.MathUtils.damp(
         rig.leftBrow.position.y,
-        0.24 + browLift,
+        0.24 + browLift + (isSpeaking ? Math.sin(this.elapsed * 4.2) * 0.012 : 0),
         6,
         dt,
       );
@@ -1595,20 +1767,37 @@ export class WallOfFacesScene {
         dt,
       );
 
-      // Mouth flips smoothly from warm smile (bottom arc) to frown (top arc)
+      // Mouth flips smoothly from warm smile to frown + speaks during live debate reply
       const targetFlip = moodNorm >= -0.05 ? Math.PI : 0;
-      const targetScaleY = 0.28 + Math.abs(moodNorm) * 0.85;
+      const talkOpen = isSpeaking
+        ? 0.45 + Math.abs(Math.sin(this.elapsed * 13.5 + rig.phaseOffset)) * 0.88
+        : 0.34;
+      const targetScaleY = isSpeaking
+        ? 0.42 + talkOpen * 0.62
+        : 0.28 + Math.abs(moodNorm) * 0.85;
       const targetY = moodNorm >= -0.05 ? -0.14 : -0.28;
       rig.mouthPivot.position.y = THREE.MathUtils.damp(
         rig.mouthPivot.position.y,
         targetY,
-        6,
+        8,
         dt,
       );
       rig.mouthPivot.scale.y = THREE.MathUtils.damp(
         rig.mouthPivot.scale.y,
         targetScaleY,
-        6,
+        isSpeaking ? 16 : 6,
+        dt,
+      );
+      rig.lowerLip.scale.y = THREE.MathUtils.damp(
+        rig.lowerLip.scale.y,
+        talkOpen,
+        16,
+        dt,
+      );
+      rig.lowerLip.position.y = THREE.MathUtils.damp(
+        rig.lowerLip.position.y,
+        isSpeaking ? -0.045 - talkOpen * 0.032 : -0.024,
+        16,
         dt,
       );
       rig.mouthBar.rotation.z = THREE.MathUtils.damp(
@@ -1618,7 +1807,15 @@ export class WallOfFacesScene {
         dt,
       );
 
-      // Niche ring stance color & subtle halo glow on hover/selection
+      // Overhead niche lamp reacts to mood, speaking, hover & selection
+      rig.lampMat.emissiveIntensity =
+        0.35 +
+        Math.max(0, moodNorm) * 0.25 +
+        rig.hoverAmount * 0.55 +
+        (isSpeaking ? 0.45 : 0) +
+        rig.reactionFlare * 0.6;
+
+      // Niche ring stance color & subtle halo glow on hover/selection/reaction flare
       rig.currentRingColor.lerp(
         isSelected ? COLOR_SELECTED : rig.targetRingColor,
         1 - Math.exp(-dt * 6),
@@ -1626,10 +1823,15 @@ export class WallOfFacesScene {
       rig.ringMat.color.copy(rig.currentRingColor);
       rig.ringMat.emissive.copy(rig.currentRingColor);
       rig.ringMat.emissiveIntensity =
-        (this.snapshot.showVoteColors ? 0.55 : 0.18) + rig.hoverAmount * 0.55;
+        (this.snapshot.showVoteColors ? 0.55 : 0.18) +
+        rig.hoverAmount * 0.55 +
+        rig.reactionFlare * 0.72;
 
       rig.haloMat.color.copy(isSelected ? COLOR_SELECTED : rig.currentRingColor);
-      rig.haloMat.opacity = rig.hoverAmount * 0.24;
+      rig.haloMat.opacity = Math.min(
+        0.38,
+        rig.hoverAmount * 0.24 + rig.reactionFlare * 0.18,
+      );
     });
   }
 

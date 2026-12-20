@@ -31,11 +31,21 @@ import {
 import type {
   CameraPreset,
   Citizen,
+  DebateTurn,
   DilemmaChoice,
   GameState,
   Proposal,
+  SavedRunRecord,
   VoteChoice,
 } from './game/types';
+import {
+  appendRunArchive,
+  clearActiveRun,
+  clearRunArchive,
+  loadActiveRun,
+  loadRunArchive,
+  saveActiveRun,
+} from './game/storage';
 import {WallOfFacesScene} from './game/wallScene';
 import {CitizenInspector} from './components/CitizenInspector';
 import {PolicyArchiveDrawer} from './components/PolicyArchiveDrawer';
@@ -127,13 +137,27 @@ export default function App() {
   const [dockOpen, setDockOpen] = useState(true);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [chronicleOpen, setChronicleOpen] = useState(false);
+  const [chronicleTab, setChronicleTab] = useState<'chronicle' | 'runs'>('chronicle');
   const [hoveredCitizenId, setHoveredCitizenId] = useState<string | null>(null);
   const [lastEndingTitle, setLastEndingTitle] = useState<string | null>(() =>
     loadBestEnding(),
   );
+  const [savedRun, setSavedRun] = useState<GameState | null>(() =>
+    loadActiveRun(),
+  );
+  const [runArchive, setRunArchive] = useState<SavedRunRecord[]>(() =>
+    loadRunArchive(),
+  );
+  const [debatingCitizenId, setDebatingCitizenId] = useState<string | null>(null);
+  const [speakingCitizenId, setSpeakingCitizenId] = useState<string | null>(null);
+  const [debateError, setDebateError] = useState<string | null>(null);
+  const [webglUnavailable, setWebglUnavailable] = useState(false);
+  const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
   const [lang, setLang] = useState<LangCode>(() => detectInitialLang());
   const [dynTrans, setDynTrans] = useState<Record<string, string>>({});
   const [translating, setTranslating] = useState(false);
+
+  const MAX_DEBATES_PER_CYCLE = 2;
 
   const ui = UI_TRANSLATIONS[lang] ?? UI_TRANSLATIONS.en;
   const langMeta = getLangMeta(lang);
@@ -160,6 +184,8 @@ export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<WallOfFacesScene | null>(null);
   const voteTimerRef = useRef<number | null>(null);
+  const speakingTimerRef = useRef<number | null>(null);
+  const archivedEndingKeyRef = useRef<string | null>(null);
 
   const activeProposal: Proposal | null = useMemo(() => {
     return (
@@ -252,6 +278,14 @@ export default function App() {
       add(`end_sum_${game.ending.id}`, game.ending.summary);
     }
 
+    if (chronicleOpen && chronicleTab === 'chronicle') {
+      game.chronicle.slice(0, 15).forEach((entry, idx) => {
+        const keyBase = `chr_${entry.cycle}_${entry.kind}_${game.chronicle.length - idx}`;
+        add(`${keyBase}_t`, entry.title);
+        add(`${keyBase}_o`, entry.outcome);
+      });
+    }
+
     const keys = Object.keys(payload);
     if (keys.length === 0) return;
 
@@ -303,6 +337,9 @@ export default function App() {
     game.resolutionMessage,
     game.passedLawsCount,
     game.ending,
+    game.chronicle,
+    chronicleOpen,
+    chronicleTab,
     selectedCitizen,
     hoveredCitizen,
     dynTrans,
@@ -327,28 +364,36 @@ export default function App() {
   useEffect(() => {
     const mount = canvasMountRef.current;
     if (!mount) return;
-    const scene = new WallOfFacesScene(
-      mount,
-      {
-        screen: game.screen,
-        citizens: game.citizens,
-        economy: game.economy,
-        selectedCitizenId: game.selectedCitizenId,
-        cameraPreset,
-        predictedVotes,
-        showVoteColors: game.phase === 'deliberation' || game.phase === 'voting',
-        inspectorOpen: Boolean(game.selectedCitizenId),
-      },
-      {
-        onCitizenClick: (id) => clickCallbackRef.current(id),
-        onCitizenHover: (id) => setHoveredCitizenId(id),
-      },
-    );
-    sceneRef.current = scene;
-    return () => {
-      scene.dispose();
-      sceneRef.current = null;
-    };
+    try {
+      const scene = new WallOfFacesScene(
+        mount,
+        {
+          screen: game.screen,
+          citizens: game.citizens,
+          economy: game.economy,
+          selectedCitizenId: game.selectedCitizenId,
+          speakingCitizenId,
+          thinkingCitizenId: debatingCitizenId,
+          cameraPreset,
+          predictedVotes,
+          showVoteColors: game.phase === 'deliberation' || game.phase === 'voting',
+          inspectorOpen: Boolean(game.selectedCitizenId),
+        },
+        {
+          onCitizenClick: (id) => clickCallbackRef.current(id),
+          onCitizenHover: (id) => setHoveredCitizenId(id),
+        },
+      );
+      sceneRef.current = scene;
+      return () => {
+        scene.dispose();
+        sceneRef.current = null;
+      };
+    } catch (err) {
+      console.error('WebGL initialization failed, switching to 2D wall fallback:', err);
+      setWebglUnavailable(true);
+      return undefined;
+    }
     // Mount WebGL canvas once
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -360,6 +405,8 @@ export default function App() {
       citizens: game.citizens,
       economy: game.economy,
       selectedCitizenId: game.selectedCitizenId,
+      speakingCitizenId,
+      thinkingCitizenId: debatingCitizenId,
       cameraPreset,
       predictedVotes,
       showVoteColors:
@@ -367,11 +414,27 @@ export default function App() {
         (game.phase === 'deliberation' || game.phase === 'voting'),
       inspectorOpen: Boolean(game.selectedCitizenId && !archiveOpen),
     });
-  }, [game, cameraPreset, predictedVotes, archiveOpen]);
+  }, [game, cameraPreset, predictedVotes, archiveOpen, speakingCitizenId, debatingCitizenId]);
 
   useEffect(() => {
     rbuiAudio.setMuted(game.muted);
   }, [game.muted]);
+
+  // Local auto-save during active runs & automatic archive on endings
+  useEffect(() => {
+    if (game.screen === 'playing' || game.screen === 'paused') {
+      saveActiveRun(game);
+      setSavedRun(game);
+    } else if (game.screen === 'ending' && game.ending) {
+      const endingKey = `${game.ending.id}:${game.cycle}:${game.passedLawsCount}:${game.chronicle.length}`;
+      if (archivedEndingKeyRef.current !== endingKey) {
+        archivedEndingKeyRef.current = endingKey;
+        clearActiveRun();
+        setSavedRun(null);
+        setRunArchive(appendRunArchive(game));
+      }
+    }
+  }, [game]);
 
   const startGame = useCallback(() => {
     rbuiAudio.playSelect();
@@ -379,14 +442,47 @@ export default function App() {
       window.clearInterval(voteTimerRef.current);
       voteTimerRef.current = null;
     }
+    if (speakingTimerRef.current) {
+      window.clearTimeout(speakingTimerRef.current);
+      speakingTimerRef.current = null;
+    }
+    archivedEndingKeyRef.current = null;
+    clearActiveRun();
     const fresh = createInitialGameState('playing');
     fresh.muted = game.muted;
     setGame(fresh);
+    setSavedRun(fresh);
+    setDebatingCitizenId(null);
+    setSpeakingCitizenId(null);
+    setDebateError(null);
     setCameraPreset('wall');
     setDockOpen(true);
     setArchiveOpen(false);
     setChronicleOpen(false);
   }, [game.muted]);
+
+  const continueGame = useCallback(() => {
+    const resumeTarget = savedRun ?? loadActiveRun();
+    if (!resumeTarget) {
+      startGame();
+      return;
+    }
+    rbuiAudio.playSelect();
+    archivedEndingKeyRef.current = null;
+    setGame({
+      ...resumeTarget,
+      screen: 'playing',
+      muted: game.muted,
+      selectedCitizenId: null,
+    });
+    setDebatingCitizenId(null);
+    setSpeakingCitizenId(null);
+    setDebateError(null);
+    setCameraPreset('wall');
+    setDockOpen(true);
+    setArchiveOpen(false);
+    setChronicleOpen(false);
+  }, [savedRun, game.muted, startGame]);
 
   const togglePause = useCallback(() => {
     setGame((prev) => {
@@ -441,10 +537,11 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [game.screen, game.selectedCitizenId, archiveOpen, chronicleOpen, startGame, togglePause]);
 
-  // Clean up vote timer on unmount
+  // Clean up timers on unmount
   useEffect(() => {
     return () => {
       if (voteTimerRef.current) window.clearInterval(voteTimerRef.current);
+      if (speakingTimerRef.current) window.clearTimeout(speakingTimerRef.current);
     };
   }, []);
 
@@ -613,6 +710,186 @@ export default function App() {
       };
     });
   };
+
+  const clearDebateError = useCallback(() => setDebateError(null), []);
+
+  const handleSendDebate = useCallback(
+    async (citizenId: string, argument: string): Promise<boolean> => {
+      const target = game.citizens.find((c) => c.id === citizenId);
+      if (!target || !activeProposal || debatingCitizenId) return false;
+      const cyclePlayerTurns = (game.debateHistory[citizenId] ?? []).filter(
+        (t) => t.cycle === game.cycle && t.speaker === 'player',
+      ).length;
+      if (cyclePlayerTurns >= MAX_DEBATES_PER_CYCLE) {
+        setDebateError(ui.debateCapReached);
+        return false;
+      }
+      setDebatingCitizenId(citizenId);
+      setDebateError(null);
+
+      const priorHistory = (game.debateHistory[citizenId] ?? []).slice(-6);
+      const predicted = predictedVotes[citizenId] ?? 'abstain';
+
+      try {
+        const res = await fetch('/api/citizen-debate', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            citizen: {
+              id: target.id,
+              name: target.name,
+              age: target.age,
+              archetype: target.archetype,
+              faction: target.faction,
+              bio: target.bio,
+              priority: target.priority,
+              mood: target.mood,
+              trust: target.trust,
+              ubiWeight: target.ubiWeight,
+              taxWeight: target.taxWeight,
+              fiscalWeight: target.fiscalWeight,
+              communityWeight: target.communityWeight,
+              techWeight: target.techWeight,
+              predictedVote: predicted,
+            },
+            proposal: {
+              title: activeProposal.title,
+              summary: activeProposal.summary,
+              isUbiSlider: activeProposal.isUbiSlider,
+            },
+            economy: game.economy,
+            ubiTarget: game.ubiTarget,
+            argument,
+            history: priorHistory.map((m) => ({
+              speaker: m.speaker,
+              text: m.text,
+            })),
+            language: lang,
+            recentDilemma: game.activeDilemma
+              ? `${game.activeDilemma.title}: ${game.activeDilemma.subtitle}`
+              : '',
+          }),
+        });
+
+        const data = (await res.json()) as {
+          error?: string;
+          reply?: string;
+          trustDelta?: number;
+          moodDelta?: number;
+          persuaded?: boolean;
+          reactionKind?: 'nod' | 'shake' | 'cheer' | 'sigh';
+          shiftNote?: string;
+        };
+
+        if (!res.ok || !data.reply) {
+          setDebateError(
+            data.error || 'Could not reach the citizen. Please try again.',
+          );
+          return false;
+        }
+
+        const trustDelta = data.trustDelta ?? 0;
+        const moodDelta = data.moodDelta ?? 0;
+        const won = Boolean(data.persuaded);
+        const reactionKind =
+          data.reactionKind ??
+          (won ? 'nod' : trustDelta < 0 ? 'shake' : 'nod');
+
+        if (won || trustDelta > 0) {
+          rbuiAudio.playPersuadeSuccess();
+        } else if (trustDelta < 0) {
+          rbuiAudio.playPersuadeResist();
+        } else {
+          rbuiAudio.playCitizenVoice(target.appearance.voiceFreq, target.mood);
+        }
+
+        const playerTurn: DebateTurn = {
+          speaker: 'player',
+          text: argument,
+          cycle: game.cycle,
+        };
+        const citizenTurn: DebateTurn = {
+          speaker: 'citizen',
+          text: data.reply,
+          cycle: game.cycle,
+          trustDelta,
+          moodDelta,
+          persuaded: won,
+          shiftNote: data.shiftNote,
+        };
+
+        setSpeakingCitizenId(citizenId);
+        if (speakingTimerRef.current) {
+          window.clearTimeout(speakingTimerRef.current);
+        }
+        speakingTimerRef.current = window.setTimeout(() => {
+          setSpeakingCitizenId((cur) => (cur === citizenId ? null : cur));
+        }, 3200);
+
+        setGame((prev) => {
+          const prevTurns = prev.debateHistory[citizenId] ?? [];
+          const nextCitizens = prev.citizens.map((c) => {
+            if (c.id !== citizenId) return c;
+            return {
+              ...c,
+              trust: Math.max(8, Math.min(100, c.trust + trustDelta)),
+              mood: Math.max(5, Math.min(100, c.mood + moodDelta)),
+              persuadedThisCycle: won || c.persuadedThisCycle,
+              lastReaction: data.reply!,
+              reactionPulse: Date.now(),
+              reactionKind,
+            };
+          });
+          return {
+            ...prev,
+            citizens: nextCitizens,
+            debateHistory: {
+              ...prev.debateHistory,
+              [citizenId]: [...prevTurns, playerTurn, citizenTurn].slice(-24),
+            },
+            debatesHeld: (prev.debatesHeld ?? 0) + 1,
+            chronicle: [
+              {
+                cycle: prev.cycle,
+                year: prev.year,
+                kind: 'persuasion',
+                title: `Debated with ${target.name}`,
+                outcome: data.shiftNote || data.reply!,
+                impactTone: won || trustDelta > 0
+                  ? 'positive'
+                  : trustDelta < 0
+                    ? 'warning'
+                    : 'neutral',
+              },
+              ...prev.chronicle,
+            ],
+          };
+        });
+        return true;
+      } catch (err) {
+        setDebateError(
+          err instanceof Error
+            ? err.message
+            : 'Network error during debate. Please try again.',
+        );
+        return false;
+      } finally {
+        setDebatingCitizenId(null);
+      }
+    },
+    [
+      game.citizens,
+      game.debateHistory,
+      game.economy,
+      game.ubiTarget,
+      game.activeDilemma,
+      game.cycle,
+      activeProposal,
+      debatingCitizenId,
+      predictedVotes,
+      lang,
+    ],
+  );
 
   const handleCallVote = () => {
     if (!activeProposal || game.phase !== 'deliberation') return;
@@ -838,11 +1115,65 @@ export default function App() {
 
   return (
     <div className="relative w-screen h-screen overflow-hidden select-none bg-[#1c1916]">
-      {/* Isolated Three.js WebGL Viewport */}
+      {/* Isolated Three.js WebGL Viewport (or playable 2D fallback if WebGL fails) */}
       <div
         ref={canvasMountRef}
-        className="absolute inset-0 w-full h-full z-0"
+        className={`absolute inset-0 w-full h-full z-0 ${webglUnavailable ? 'hidden' : ''}`}
       />
+      {webglUnavailable && (
+        <div
+          dir={langMeta.dir}
+          className="absolute inset-0 z-0 bg-gradient-to-b from-[#2c251f] via-[#211c17] to-[#171411] overflow-y-auto rbui-scroll pt-28 pb-36 px-4 md:px-8"
+        >
+          <p className="text-center text-xs text-[#cbbda9] mb-4 max-w-lg mx-auto">
+            {ui.webglFallbackNotice}
+          </p>
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-w-4xl mx-auto">
+            {game.citizens.map((c) => {
+              const stance = predictedVotes[c.id] ?? 'abstain';
+              const isSel = game.selectedCitizenId === c.id;
+              return (
+                <button
+                  key={c.id}
+                  onClick={() => clickCallbackRef.current(c.id)}
+                  className={`text-start p-3 rounded-xl border transition-colors cursor-pointer bg-[#25201b]/90 ${
+                    isSel
+                      ? 'border-[#d9a05b]'
+                      : 'border-[#f4efe8]/14 hover:border-[#d9a05b]/50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{backgroundColor: c.appearance.outfitColor}}
+                    />
+                    <span
+                      className={`text-[10px] font-medium ${
+                        stance === 'yes'
+                          ? 'text-[#6ad0a0]'
+                          : stance === 'no'
+                            ? 'text-[#ef897a]'
+                            : 'text-[#ecc078]'
+                      }`}
+                    >
+                      {stance === 'yes' ? ui.yes : stance === 'no' ? ui.no : ui.undecided}
+                    </span>
+                  </div>
+                  <p className="font-display text-sm text-[#f4efe8] mt-1.5 truncate">
+                    {c.name}
+                  </p>
+                  <p className="text-[11px] text-[#cbbda9] truncate">
+                    {tr(`arch_${c.id}`, c.archetype)}
+                  </p>
+                  <p className="text-[10px] font-mono-num text-[#a89b89] mt-1">
+                    {ui.mood} {c.mood} · {ui.trust} {c.trust}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* TITLE SCREEN — Floating editorial lockup over calm negative space */}
       {game.screen === 'title' && (
@@ -867,11 +1198,24 @@ export default function App() {
                 {ui.tagline}
               </p>
               <div className="flex flex-wrap items-center gap-3 mt-6">
+                {savedRun && (
+                  <button
+                    onClick={continueGame}
+                    className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-[#d9a05b] text-[#1c1916] font-semibold text-sm hover:bg-[#e7b476] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Play className="w-4 h-4" />
+                    {ui.continueAssembly}
+                  </button>
+                )}
                 <button
                   onClick={startGame}
-                  className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-[#d9a05b] text-[#1c1916] font-semibold text-sm hover:bg-[#e7b476] transition-colors cursor-pointer whitespace-nowrap"
+                  className={
+                    savedRun
+                      ? 'inline-flex items-center gap-2 px-4 py-3 rounded-lg border border-[#d9a05b]/45 text-[#e6ddd0] text-sm font-medium hover:bg-[#d9a05b]/12 transition-colors cursor-pointer whitespace-nowrap'
+                      : 'inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-[#d9a05b] text-[#1c1916] font-semibold text-sm hover:bg-[#e7b476] transition-colors cursor-pointer whitespace-nowrap'
+                  }
                 >
-                  {ui.startGame}
+                  {savedRun ? ui.newAssembly : ui.startGame}
                   <ArrowRight className="w-4 h-4" />
                 </button>
                 <button
@@ -882,11 +1226,30 @@ export default function App() {
                   {ui.policyArchive}
                 </button>
               </div>
-              {lastEndingTitle && (
-                <p className="text-xs text-[#cbbda9] mt-4">
-                  {ui.previousOutcome}:{' '}
-                  <span className="text-[#e6ddd0]">{lastEndingTitle}</span>
+              {savedRun && (
+                <p className="text-xs text-[#cbbda9] mt-3 font-mono-num">
+                  {ui.savedAutoNote} · {ui.cycle} {savedRun.cycle}/{savedRun.maxCycles} · {savedRun.year}
                 </p>
+              )}
+              {lastEndingTitle && (
+                <div className="flex items-center justify-between gap-3 text-xs text-[#cbbda9] mt-3 pt-3 border-t border-[#f4efe8]/12">
+                  <span>
+                    {ui.previousOutcome}:{' '}
+                    <span className="text-[#e6ddd0]">{lastEndingTitle}</span>
+                  </span>
+                  {runArchive.length > 0 && (
+                    <button
+                      onClick={() => {
+                        setChronicleTab('runs');
+                        setArchiveOpen(false);
+                        setChronicleOpen(true);
+                      }}
+                      className="font-mono-num text-[#d9a05b] hover:text-[#ecc078] underline underline-offset-2 cursor-pointer"
+                    >
+                      {runArchive.length} {ui.viewRuns}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 
@@ -1044,6 +1407,55 @@ export default function App() {
             </div>
           </header>
 
+          {/* Compact Mobile / Tablet Economic Strip */}
+          <div
+            dir={langMeta.dir}
+            className="flex lg:hidden fixed top-[58px] left-3 right-3 z-20 items-center gap-3 overflow-x-auto bg-[#1c1916]/90 border border-[#f4efe8]/14 rounded-xl px-3 py-1.5 text-[11px] shadow-lg whitespace-nowrap"
+          >
+            <span>
+              <span className="text-[#a89b89] me-1">{ui.treasury}</span>
+              <span className="font-mono-num text-[#f4efe8]">${eco.treasury}M</span>
+            </span>
+            <span className="text-[#f4efe8]/18">|</span>
+            <span>
+              <span className="text-[#a89b89] me-1">{ui.ubi}</span>
+              <span className="font-mono-num text-[#e0b270]">${eco.ubiMonthly}</span>
+            </span>
+            <span className="text-[#f4efe8]/18">|</span>
+            <span>
+              <span className="text-[#a89b89] me-1">{ui.inflation}</span>
+              <span className={`font-mono-num ${eco.inflation >= 10 ? 'text-[#ef897a]' : 'text-[#f4efe8]'}`}>
+                {eco.inflation.toFixed(1)}%
+              </span>
+            </span>
+            <span className="text-[#f4efe8]/18">|</span>
+            <span>
+              <span className="text-[#a89b89] me-1">{ui.debt}</span>
+              <span className={`font-mono-num ${eco.debt >= 82 ? 'text-[#ef897a]' : 'text-[#f4efe8]'}`}>
+                {eco.debt.toFixed(0)}%
+              </span>
+            </span>
+            <span className="text-[#f4efe8]/18">|</span>
+            <span>
+              <span className="text-[#a89b89] me-1">{ui.auto}</span>
+              <span className="font-mono-num text-[#f4efe8]">{eco.automation.toFixed(0)}%</span>
+            </span>
+            <span className="text-[#f4efe8]/18">|</span>
+            <span>
+              <span className="text-[#a89b89] me-1">{ui.cohesion}</span>
+              <span className={`font-mono-num ${eco.cohesion <= 34 ? 'text-[#ef897a]' : eco.cohesion >= 68 ? 'text-[#6ad0a0]' : 'text-[#f4efe8]'}`}>
+                {eco.cohesion}
+              </span>
+            </span>
+            <span className="text-[#f4efe8]/18">|</span>
+            <span>
+              <span className="text-[#a89b89] me-1">{ui.dignity}</span>
+              <span className={`font-mono-num ${eco.dignity >= 70 ? 'text-[#6ad0a0]' : 'text-[#f4efe8]'}`}>
+                {eco.dignity}
+              </span>
+            </span>
+          </div>
+
           {/* Subtle Hover Name Tooltip (top center under strip) */}
           {hoveredCitizen && !selectedCitizen && (
             <div className="pointer-events-none fixed top-[62px] left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-lg bg-[#1c1916]/88 border border-[#d9a05b]/40 text-xs text-[#f4efe8] whitespace-nowrap">
@@ -1075,7 +1487,7 @@ export default function App() {
             </div>
           )}
 
-          {/* Citizen Inspector Slide-Over */}
+          {/* Citizen Inspector Slide-Over (Profile + Live Debate) */}
           <CitizenInspector
             citizen={archiveOpen ? null : selectedCitizen}
             proposal={activeProposal}
@@ -1086,6 +1498,15 @@ export default function App() {
             }
             influence={game.influence}
             canAct={game.phase === 'deliberation'}
+            cycle={game.cycle}
+            maxDebatesPerCycle={MAX_DEBATES_PER_CYCLE}
+            debateTurns={
+              selectedCitizen ? game.debateHistory[selectedCitizen.id] ?? [] : []
+            }
+            debating={
+              Boolean(selectedCitizen && debatingCitizenId === selectedCitizen.id)
+            }
+            debateError={debateError}
             ui={ui}
             tr={tr}
             onClose={() => {
@@ -1095,57 +1516,9 @@ export default function App() {
             onListen={handleListen}
             onPersuade={handlePersuade}
             onConcede={handleConcede}
+            onSendDebate={handleSendDebate}
+            onClearDebateError={clearDebateError}
           />
-
-          {/* Chronicle Slide-Over */}
-          {chronicleOpen && !archiveOpen && (
-            <aside className="fixed top-[72px] end-4 bottom-[106px] z-30 w-[332px] max-w-[90vw] flex flex-col bg-[#1e1a16]/95 border border-[#f4efe8]/16 rounded-xl text-[#f4efe8] shadow-2xl overflow-hidden">
-              <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#f4efe8]/12">
-                <h3 className="font-display text-base font-medium">
-                  {ui.chronicleTitle}
-                </h3>
-                <button
-                  onClick={() => setChronicleOpen(false)}
-                  className="text-xs text-[#cbbda9] hover:text-[#f4efe8] cursor-pointer"
-                >
-                  {ui.close}
-                </button>
-              </div>
-              <div className="flex-1 overflow-y-auto rbui-scroll p-4 space-y-3">
-                {game.chronicle.length === 0 ? (
-                  <p className="text-xs text-[#a89b89]">{ui.chronicleEmpty}</p>
-                ) : (
-                  game.chronicle.map((item, i) => (
-                    <div
-                      key={i}
-                      className="pb-3 border-b border-[#f4efe8]/10 text-xs space-y-0.5"
-                    >
-                      <div className="flex items-center justify-between text-[#a89b89]">
-                        <span>
-                          {ui.cycle} {item.cycle} · {item.year}
-                        </span>
-                        <span
-                          className={
-                            item.impactTone === 'positive'
-                              ? 'text-[#6ad0a0]'
-                              : item.impactTone === 'warning'
-                                ? 'text-[#ef897a]'
-                                : 'text-[#cbbda9]'
-                          }
-                        >
-                          {item.kind}
-                        </span>
-                      </div>
-                      <p className="font-medium text-[#f4efe8]">{item.title}</p>
-                      <p className="text-[#cbbda9] leading-relaxed">
-                        {item.outcome}
-                      </p>
-                    </div>
-                  ))
-                )}
-              </div>
-            </aside>
-          )}
 
           {/* DILEMMA SHEET (Positioned low so citizens remain visible above!) */}
           {game.phase === 'dilemma' && game.activeDilemma && (
@@ -1464,7 +1837,7 @@ export default function App() {
               {tr(`end_sum_${game.ending.id}`, game.ending.summary)}
             </p>
 
-            <div className="grid grid-cols-4 gap-3 pt-1 text-center">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-1 text-center">
               <div className="p-2.5 rounded-lg bg-[#27221d]">
                 <p className="text-[11px] text-[#a89b89]">{ui.dignity}</p>
                 <p className="font-mono-num text-lg font-semibold text-[#f4efe8]">
@@ -1489,6 +1862,12 @@ export default function App() {
                   {game.passedLawsCount}
                 </p>
               </div>
+              <div className="p-2.5 rounded-lg bg-[#27221d] col-span-2 sm:col-span-1">
+                <p className="text-[11px] text-[#a89b89]">{ui.debatesHeld}</p>
+                <p className="font-mono-num text-lg font-semibold text-[#e0b270]">
+                  {game.debatesHeld}
+                </p>
+              </div>
             </div>
 
             <div className="flex items-center justify-end gap-3 pt-2">
@@ -1508,6 +1887,171 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Chronicle & Past Runs Archive Slide-Over */}
+      {chronicleOpen && !archiveOpen && (
+        <aside
+          dir={langMeta.dir}
+          className="fixed top-[72px] end-4 bottom-[106px] z-30 w-[356px] max-w-[92vw] flex flex-col bg-[#1e1a16]/95 border border-[#f4efe8]/16 rounded-xl text-[#f4efe8] shadow-2xl overflow-hidden"
+        >
+          <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#f4efe8]/12">
+            <h3 className="font-display text-base font-medium">
+              {chronicleTab === 'chronicle' ? ui.chronicleTitle : ui.pastRunsTab}
+            </h3>
+            <button
+              onClick={() => setChronicleOpen(false)}
+              className="text-xs text-[#cbbda9] hover:text-[#f4efe8] cursor-pointer"
+            >
+              {ui.close}
+            </button>
+          </div>
+          <div className="flex border-b border-[#f4efe8]/10 bg-[#171411] px-2 pt-2 gap-1">
+            <button
+              onClick={() => setChronicleTab('chronicle')}
+              className={`flex-1 py-1.5 text-xs font-medium rounded-t-lg cursor-pointer transition-colors ${
+                chronicleTab === 'chronicle'
+                  ? 'bg-[#1e1a16] text-[#f4efe8] border-x border-t border-[#f4efe8]/12'
+                  : 'text-[#a89b89] hover:text-[#e6ddd0]'
+              }`}
+            >
+              {ui.chronicleTab}
+            </button>
+            <button
+              onClick={() => setChronicleTab('runs')}
+              className={`flex-1 py-1.5 text-xs font-medium rounded-t-lg cursor-pointer transition-colors ${
+                chronicleTab === 'runs'
+                  ? 'bg-[#1e1a16] text-[#e0b270] border-x border-t border-[#f4efe8]/12'
+                  : 'text-[#a89b89] hover:text-[#e6ddd0]'
+              }`}
+            >
+              {ui.pastRunsTab} ({runArchive.length})
+            </button>
+          </div>
+
+          {chronicleTab === 'chronicle' ? (
+            <div className="flex-1 overflow-y-auto rbui-scroll p-4 space-y-3">
+              {game.chronicle.length === 0 ? (
+                <p className="text-xs text-[#a89b89]">{ui.chronicleEmpty}</p>
+              ) : (
+                game.chronicle.map((item, i) => {
+                  const keyBase = `chr_${item.cycle}_${item.kind}_${game.chronicle.length - i}`;
+                  return (
+                    <div
+                      key={i}
+                      className="pb-3 border-b border-[#f4efe8]/10 text-xs space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between text-[#a89b89]">
+                        <span>
+                          {ui.cycle} {item.cycle} · {item.year}
+                        </span>
+                        <span
+                          className={
+                            item.impactTone === 'positive'
+                              ? 'text-[#6ad0a0]'
+                              : item.impactTone === 'warning'
+                                ? 'text-[#ef897a]'
+                                : 'text-[#cbbda9]'
+                          }
+                        >
+                          {item.kind}
+                        </span>
+                      </div>
+                      <p className="font-medium text-[#f4efe8]">
+                        {tr(`${keyBase}_t`, item.title)}
+                      </p>
+                      <p className="text-[#cbbda9] leading-relaxed">
+                        {tr(`${keyBase}_o`, item.outcome)}
+                      </p>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          ) : (
+            <div className="flex-1 overflow-y-auto rbui-scroll p-4 space-y-3">
+              {runArchive.length === 0 ? (
+                <p className="text-xs text-[#a89b89] leading-relaxed">
+                  {ui.pastRunsEmpty}
+                </p>
+              ) : (
+                <>
+                  {runArchive.map((run) => {
+                    const isExpanded = expandedRunId === run.id;
+                    return (
+                      <div
+                        key={run.id}
+                        className="pb-3 border-b border-[#f4efe8]/10 text-xs space-y-1.5"
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <p className="font-display text-sm text-[#f4efe8]">
+                            {ui.endings[run.endingId]?.title ?? run.endingTitle}
+                          </p>
+                          <span className="font-mono-num text-[10px] text-[#a89b89]">
+                            {run.year}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-1.5 text-[10px] font-mono-num text-[#cbbda9]">
+                          <span>
+                            {ui.dignity} {run.dignity}
+                          </span>
+                          <span>
+                            {ui.cohesion} {run.cohesion}
+                          </span>
+                          <span>
+                            {ui.inflation} {run.inflation.toFixed(1)}%
+                          </span>
+                          <span>
+                            {ui.debatesHeld} {run.debatesHeld ?? 0}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="text-[#9b8e7c]">
+                            {ui.cycle} {run.cyclesPlayed} · {ui.lawsPassed}: {run.lawsPassed}
+                          </span>
+                          {run.chronicle && run.chronicle.length > 0 && (
+                            <button
+                              onClick={() =>
+                                setExpandedRunId(isExpanded ? null : run.id)
+                              }
+                              className="text-[#d9a05b] hover:text-[#ecc078] cursor-pointer"
+                            >
+                              {isExpanded ? ui.hideChronicle : ui.viewChronicle}
+                            </button>
+                          )}
+                        </div>
+                        {isExpanded && run.chronicle && (
+                          <div className="mt-2 pt-2 border-t border-[#f4efe8]/8 space-y-2 max-h-48 overflow-y-auto rbui-scroll pe-1">
+                            {run.chronicle.map((cItem, ci) => (
+                              <div key={ci} className="text-[11px] space-y-0.5">
+                                <p className="text-[#a89b89]">
+                                  {ui.cycle} {cItem.cycle} · {cItem.title}
+                                </p>
+                                <p className="text-[#d6cbb9] leading-snug">
+                                  {cItem.outcome}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  <button
+                    onClick={() => {
+                      clearRunArchive();
+                      setRunArchive([]);
+                      setExpandedRunId(null);
+                    }}
+                    className="w-full py-2 text-[11px] text-[#cbbda9] hover:text-[#ef897a] transition-colors cursor-pointer"
+                  >
+                    {ui.clearArchive}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </aside>
       )}
 
       {/* Grounded Policy Archive Slide-Over Drawer (Gemini Helium) */}
