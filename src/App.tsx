@@ -14,6 +14,7 @@ import {
   Eye,
   ArrowRight,
   ScrollText,
+  Share2,
 } from 'lucide-react';
 import {rbuiAudio} from './game/audio';
 import {
@@ -156,6 +157,9 @@ export default function App() {
   const [lang, setLang] = useState<LangCode>(() => detectInitialLang());
   const [dynTrans, setDynTrans] = useState<Record<string, string>>({});
   const [translating, setTranslating] = useState(false);
+  const [shareStatus, setShareStatus] = useState<'idle' | 'copied' | 'shared'>(
+    'idle',
+  );
 
   const MAX_DEBATES_PER_CYCLE = 2;
 
@@ -172,6 +176,30 @@ export default function App() {
     document.documentElement.dir = langMeta.dir;
     document.title = `${ui.title}: ${ui.subtitle}`;
   }, [lang, langMeta.dir, ui.title, ui.subtitle]);
+
+  const handleShare = useCallback(async () => {
+    const url = window.location.href;
+    const data = {
+      title: `${ui.title}: ${ui.subtitle}`,
+      text: ui.tagline,
+      url,
+    };
+
+    try {
+      if (navigator.share) {
+        await navigator.share(data);
+        setShareStatus('shared');
+      } else {
+        await navigator.clipboard.writeText(url);
+        setShareStatus('copied');
+      }
+      window.setTimeout(() => setShareStatus('idle'), 2200);
+    } catch (error) {
+      if ((error as DOMException).name !== 'AbortError') {
+        setShareStatus('idle');
+      }
+    }
+  }, [ui.subtitle, ui.tagline, ui.title]);
 
   const tr = useCallback(
     (key: string, fallback: string) => {
@@ -1224,6 +1252,22 @@ export default function App() {
                 >
                   <FileText className="w-4 h-4" />
                   {ui.policyArchive}
+                </button>
+                <button
+                  onClick={handleShare}
+                  className="inline-flex items-center gap-2 px-4 py-3 rounded-lg border border-[#f4efe8]/22 text-[#f4efe8] text-sm font-medium hover:bg-[#f4efe8]/10 transition-colors cursor-pointer whitespace-nowrap"
+                  aria-label="Share RBUI"
+                >
+                  {shareStatus === 'copied' ? (
+                    <Check className="w-4 h-4 text-[#6ad0a0]" />
+                  ) : (
+                    <Share2 className="w-4 h-4" />
+                  )}
+                  {shareStatus === 'copied'
+                    ? 'Link copied'
+                    : shareStatus === 'shared'
+                      ? 'Shared'
+                      : 'Share'}
                 </button>
               </div>
               {savedRun && (

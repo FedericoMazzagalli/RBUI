@@ -156,7 +156,9 @@ export function PolicyArchiveDrawer({
     setLoading(true);
     setError('');
     try {
-      const resp = await fetch('/assets/aistudio/__PITCH_DECK_fd4d3bf0.pdf');
+      const resp = await fetch(
+        `${import.meta.env.BASE_URL}assets/aistudio/__PITCH_DECK_fd4d3bf0.pdf`,
+      );
       if (!resp.ok) {
         throw new Error('Could not load the bundled RBUI pitch deck.');
       }
